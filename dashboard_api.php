@@ -35,9 +35,14 @@ if ($role === 'manager') {
     }
     $stmt->close();
 } else {
-    if ($userLocationId) {
-        $allowedLocationIds = [$userLocationId];
+    $stmt = $conn->prepare("SELECT location_id FROM user_locations WHERE user_id = ?");
+    $stmt->bind_param("i", $userId);
+    $stmt->execute();
+    $res = $stmt->get_result();
+    while ($r = $res->fetch_assoc()) {
+        $allowedLocationIds[] = (int)$r['location_id'];
     }
+    $stmt->close();
 }
 
 function logAudit($conn, $userId, $username, $actionName, $details, $ip) {
@@ -61,23 +66,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && $action === 'data') {
         }
     }
 
-    // Determine which location IDs to query
+// Determine which location IDs to query
     $selectedIds = [];
-    if ($role === 'manager') {
-        if (!empty($_GET['location_ids'])) {
-            foreach (explode(',', $_GET['location_ids']) as $p) {
-                $id = (int)trim($p);
-                if (in_array($id, $allowedLocationIds, true)) {
-                    $selectedIds[] = $id;
-                }
+    if (!empty($_GET['location_ids'])) {
+        foreach (explode(',', $_GET['location_ids']) as $p) {
+            $id = (int)trim($p);
+            if (in_array($id, $allowedLocationIds, true)) {
+                $selectedIds[] = $id;
             }
-            $selectedIds = array_values(array_unique($selectedIds));
         }
-        if (empty($selectedIds) && !empty($allowedLocationIds)) {
-            $selectedIds = [$allowedLocationIds[0]];
-        }
-    } else {
-        $selectedIds = $allowedLocationIds;
+        $selectedIds = array_values(array_unique($selectedIds));
+    }
+    if (empty($selectedIds) && !empty($allowedLocationIds)) {
+        $selectedIds = [$allowedLocationIds[0]];
     }
 
     $items   = [];
@@ -167,6 +168,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && $action === 'data') {
             ");
         }
         while ($row = $res->fetch_assoc()) {
+            $locRes = $conn->query("SELECT location_id FROM user_locations WHERE user_id = " . (int)$row['id']);
+            $row['location_ids'] = [];
+            while ($lr = $locRes->fetch_assoc()) {
+                $row['location_ids'][] = (int)$lr['location_id'];
+            }
             $users[] = $row;
         }
     }
@@ -188,34 +194,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && $action === 'data') {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $input = json_decode(file_get_contents('php://input'), true) ?? [];
 
-    // 1. Employee/Manager: Submit a change request
-    if ($action === 'request_change') {
+   if ($action === 'request_change') {
         $locationId = isset($input['location_id']) ? (int)$input['location_id'] : ($allowedLocationIds[0] ?? 0);
-        $changeType = trim($input['change_type'] ?? '');
-        $payload    = $input['payload'] ?? [];
+        $kind       = trim($input['kind'] ?? '');
+        $note       = trim($input['note'] ?? '');
 
         if (!in_array($locationId, $allowedLocationIds, true)) {
             http_response_code(403);
             echo json_encode(['error' => 'You do not have access to this location']);
             exit;
         }
-        if ($changeType === '') {
+        if (!in_array($kind, ['stock', 'sale', 'item'], true)) {
             http_response_code(400);
-            echo json_encode(['error' => 'Change type is required']);
+            echo json_encode(['error' => 'Invalid change kind']);
             exit;
         }
 
-        $payloadJson = json_encode($payload);
-        $stmt = $conn->prepare("
-            INSERT INTO changes (location_id, requested_by, change_type, payload, status)
-            VALUES (?, ?, ?, ?, 'pending')
-        ");
-        $stmt->bind_param("iiss", $locationId, $userId, $changeType, $payloadJson);
+        if ($kind === 'stock' || $kind === 'sale') {
+            $itemId = (int)($input['item_id'] ?? 0);
+            $stmt = $conn->prepare("SELECT name, location_id FROM items WHERE id = ?");
+            $stmt->bind_param("i", $itemId);
+            $stmt->execute();
+            $itemRow = $stmt->get_result()->fetch_assoc();
+            $stmt->close();
+
+            if (!$itemRow || !in_array((int)$itemRow['location_id'], $allowedLocationIds, true)) {
+                http_response_code(403);
+                echo json_encode(['error' => 'Item not found in your allowed locations']);
+                exit;
+            }
+            $locationId = (int)$itemRow['location_id'];
+            $itemName   = $itemRow['name'];
+
+            if ($kind === 'stock') {
+                $delta = (float)($input['delta'] ?? 0);
+                $stmt = $conn->prepare("
+                    INSERT INTO changes (kind, location_id, item_id, item_name, delta, note, requested_by)
+                    VALUES ('stock', ?, ?, ?, ?, ?, ?)
+                ");
+                $stmt->bind_param("iisdsi", $locationId, $itemId, $itemName, $delta, $note, $userId);
+            } else {
+                $qty = (float)($input['qty'] ?? 0);
+                $stmt = $conn->prepare("
+                    INSERT INTO changes (kind, location_id, item_id, item_name, qty, note, requested_by)
+                    VALUES ('sale', ?, ?, ?, ?, ?, ?)
+                ");
+                $stmt->bind_param("iisdsi", $locationId, $itemId, $itemName, $qty, $note, $userId);
+            }
+        } else {
+            $itemName      = trim($input['item_name'] ?? '');
+            $proposedType  = ($input['proposed_type'] ?? '') === 'product' ? 'product' : 'material';
+            $proposedUnit  = trim($input['proposed_unit'] ?? '');
+            $proposedQty   = (float)($input['proposed_qty'] ?? 0);
+            $proposedCost  = (float)($input['proposed_cost'] ?? 0);
+            $proposedPrice = isset($input['proposed_price']) && $input['proposed_price'] !== '' ? (float)$input['proposed_price'] : null;
+
+            if ($itemName === '' || $proposedUnit === '') {
+                http_response_code(400);
+                echo json_encode(['error' => 'Item name and unit are required']);
+                exit;
+            }
+
+            $stmt = $conn->prepare("
+                INSERT INTO changes (kind, location_id, item_name, proposed_type, proposed_unit, proposed_qty, proposed_cost, proposed_price, note, requested_by)
+                VALUES ('item', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->bind_param("isssdddsi", $locationId, $itemName, $proposedType, $proposedUnit, $proposedQty, $proposedCost, $proposedPrice, $note, $userId);
+        }
+
         $stmt->execute();
         $changeId = $conn->insert_id;
         $stmt->close();
 
-        logAudit($conn, $userId, $username, 'change.request', ['id' => $changeId, 'location_id' => $locationId, 'type' => $changeType], $ip);
+        logAudit($conn, $userId, $username, 'change.request', ['id' => $changeId, 'location_id' => $locationId, 'kind' => $kind], $ip);
         echo json_encode(['ok' => true, 'id' => $changeId]);
         exit;
     }
@@ -252,8 +303,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    // 3. Manager: Approve or reject a pending change
-    if ($action === 'decide_change') {
+  if ($action === 'decide_change') {
         if ($role !== 'manager') {
             http_response_code(403);
             echo json_encode(['error' => 'Managers only']);
@@ -261,6 +311,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $changeId = (int)($input['change_id'] ?? 0);
         $decision = ($input['decision'] ?? '') === 'approved' ? 'approved' : 'rejected';
+        $reason   = trim($input['reason'] ?? '');
 
         $conn->begin_transaction();
         try {
@@ -281,55 +332,62 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             if ($decision === 'approved') {
-                $payload = json_decode($change['payload'] ?? '{}', true) ?? [];
-                $locId   = (int)$change['location_id'];
-                $type    = $change['change_type'] ?? '';
+                $locId = (int)$change['location_id'];
+                $kind  = $change['kind'];
 
-                if ($type === 'add_item') {
+                if ($kind === 'item') {
                     $stmt = $conn->prepare("
                         INSERT INTO items (location_id, name, type, unit, quantity, low_threshold, cost_per_unit, price)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
                     ");
-                    $name  = $payload['name'] ?? 'Item';
-                    $itype = $payload['type'] ?? 'ingredient';
-                    $unit  = $payload['unit'] ?? 'unit';
-                    $qty   = (float)($payload['quantity'] ?? 0);
-                    $low   = (float)($payload['low_threshold'] ?? 5);
-                    $cost  = (float)($payload['cost_per_unit'] ?? 0);
-                    $price = (float)($payload['price'] ?? 0);
-                    $stmt->bind_param("isssdddd", $locId, $name, $itype, $unit, $qty, $low, $cost, $price);
+                    $stmt->bind_param(
+                        "isssddd",
+                        $locId,
+                        $change['item_name'],
+                        $change['proposed_type'],
+                        $change['proposed_unit'],
+                        $change['proposed_qty'],
+                        $change['proposed_cost'],
+                        $change['proposed_price']
+                    );
                     $stmt->execute();
                     $stmt->close();
-                } elseif ($type === 'adjust_stock') {
-                    $itemId = (int)($payload['item_id'] ?? 0);
-                    $delta  = (float)($payload['delta'] ?? 0);
+                } elseif ($kind === 'stock') {
+                    $itemId = (int)$change['item_id'];
+                    $delta  = (float)$change['delta'];
                     $stmt = $conn->prepare("UPDATE items SET quantity = GREATEST(0, quantity + ?) WHERE id = ? AND location_id = ?");
                     $stmt->bind_param("dii", $delta, $itemId, $locId);
                     $stmt->execute();
                     $stmt->close();
-                } elseif ($type === 'record_sale') {
-                    $total = (float)($payload['total'] ?? 0);
-                    $stmt = $conn->prepare("INSERT INTO sales (location_id, total, sold_at) VALUES (?, ?, NOW())");
-                    $stmt->bind_param("id", $locId, $total);
-                    $stmt->execute();
-                    $stmt->close();
-                } elseif ($type === 'record_cost') {
-                    $amount = (float)($payload['amount'] ?? 0);
-                    $stmt = $conn->prepare("INSERT INTO costs (location_id, amount, incurred_at) VALUES (?, ?, NOW())");
-                    $stmt->bind_param("id", $locId, $amount);
-                    $stmt->execute();
-                    $stmt->close();
-                } elseif ($type === 'archive_item') {
-                    $itemId = (int)($payload['item_id'] ?? 0);
-                    $stmt = $conn->prepare("UPDATE items SET archived = 1 WHERE id = ? AND location_id = ?");
+               } elseif ($kind === 'sale') {
+                    $itemId = (int)$change['item_id'];
+                    $qty    = (float)$change['qty'];
+
+                    $stmt = $conn->prepare("SELECT price FROM items WHERE id = ? AND location_id = ?");
                     $stmt->bind_param("ii", $itemId, $locId);
+                    $stmt->execute();
+                    $pRow = $stmt->get_result()->fetch_assoc();
+                    $stmt->close();
+
+                    $total = $qty * (float)($pRow['price'] ?? 0);
+
+                    $stmt = $conn->prepare("UPDATE items SET quantity = GREATEST(0, quantity - ?) WHERE id = ? AND location_id = ?");
+                    $stmt->bind_param("dii", $qty, $itemId, $locId);
+                    $stmt->execute();
+                    $stmt->close();
+
+                    $stmt = $conn->prepare("
+                        INSERT INTO sales (item_id, item_name, location_id, qty, total, sold_at, change_id)
+                        VALUES (?, ?, ?, ?, ?, NOW(), ?)
+                    ");
+                    $stmt->bind_param("isiddi", $itemId, $change['item_name'], $locId, $qty, $total, $changeId);
                     $stmt->execute();
                     $stmt->close();
                 }
             }
 
-            $stmt = $conn->prepare("UPDATE changes SET status = ? WHERE id = ?");
-            $stmt->bind_param("si", $decision, $changeId);
+            $stmt = $conn->prepare("UPDATE changes SET status = ?, reason = ?, decided_by = ?, decided_at = NOW() WHERE id = ?");
+            $stmt->bind_param("ssii", $decision, $reason, $userId, $changeId);
             $stmt->execute();
             $stmt->close();
 
@@ -375,7 +433,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    // 5. Manager: Change a user's role (manager/employee) and location
+    // 5. Manager: Change a user's role (manager/employee) and assigned locations
     if ($action === 'update_user') {
         if ($role !== 'manager') {
             http_response_code(403);
@@ -384,7 +442,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $targetId = (int)($input['user_id'] ?? 0);
         $newRole  = ($input['role'] ?? '') === 'manager' ? 'manager' : 'employee';
-        $newLocId = isset($input['location_id']) && $input['location_id'] !== '' ? (int)$input['location_id'] : null;
 
         if ($targetId === $userId && $newRole !== 'manager') {
             http_response_code(400);
@@ -392,11 +449,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
-        // Prevent assigning someone to a location this manager doesn't own
-        if ($newLocId !== null && !in_array($newLocId, $allowedLocationIds, true)) {
-            http_response_code(403);
-            echo json_encode(['error' => 'Cannot assign user to a location you do not own']);
-            exit;
+        // Validate assigned location IDs
+        $rawLocIds = $input['location_ids'] ?? [];
+        $newLocIds = [];
+        if (is_array($rawLocIds)) {
+            foreach ($rawLocIds as $lid) {
+                $lid = (int)$lid;
+                if (!in_array($lid, $allowedLocationIds, true)) {
+                    http_response_code(403);
+                    echo json_encode(['error' => 'Cannot assign user to a location you do not own']);
+                    exit;
+                }
+                $newLocIds[] = $lid;
+            }
+            $newLocIds = array_values(array_unique($newLocIds));
         }
 
         // Prevent editing another company's user
@@ -416,12 +482,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $check->close();
 
+        // Keep users.location_id synced to the first selected location (or NULL)
+        $primaryLocId = !empty($newLocIds) ? $newLocIds[0] : null;
+
         $stmt = $conn->prepare("UPDATE users SET role = ?, location_id = ? WHERE id = ?");
-        $stmt->bind_param("sii", $newRole, $newLocId, $targetId);
+        $stmt->bind_param("sii", $newRole, $primaryLocId, $targetId);
         $stmt->execute();
         $stmt->close();
 
-        logAudit($conn, $userId, $username, 'user.update', ['target_id' => $targetId, 'role' => $newRole, 'location_id' => $newLocId], $ip);
+        // Replace user's location assignments in user_locations
+        $stmt = $conn->prepare("DELETE FROM user_locations WHERE user_id = ?");
+        $stmt->bind_param("i", $targetId);
+        $stmt->execute();
+        $stmt->close();
+
+        if (!empty($newLocIds)) {
+            $stmt = $conn->prepare("INSERT INTO user_locations (user_id, location_id) VALUES (?, ?)");
+            foreach ($newLocIds as $lid) {
+                $stmt->bind_param("ii", $targetId, $lid);
+                $stmt->execute();
+            }
+            $stmt->close();
+        }
+
+        logAudit($conn, $userId, $username, 'user.update', ['target_id' => $targetId, 'role' => $newRole, 'location_ids' => $newLocIds], $ip);
         echo json_encode(['ok' => true]);
         exit;
     }

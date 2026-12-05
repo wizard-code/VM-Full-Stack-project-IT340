@@ -4,24 +4,40 @@ window.addEventListener("pageshow", async () => {
         window.location.replace("Loginpage.html");
     }
 });
+let lastDataJson = "";
 let invChart = null;
 let salesChart = null;
 let costChart = null;
 let currentUser = null;
 let selectedLocationIds = [];
-async function loadDashboard() {
+let currentItems = [];
+
+async function loadDashboard(isAuto = false) {
+    if (isAuto) {
+        const active = document.activeElement;
+        const isEditing = active && (active.tagName === "INPUT" || active.tagName === "SELECT");
+        const hasOpenDropdown = document.querySelector(".loc-dropdown[open]");
+        if (isEditing || hasOpenDropdown) return;
+    }
+
     const range = document.getElementById("rangeSelect").value;
     const locParam = selectedLocationIds.join(",");
     const url = `dashboard_api.php?action=data&location_ids=${encodeURIComponent(locParam)}&range=${encodeURIComponent(range)}`;
 
-    const res = await fetch(url);
+    const res = await fetch(url, { cache: "no-store" });
     if (res.status === 401) {
         window.location.href = "Loginpage.html";
         return;
     }
-    const data = await res.json();
+
+    const rawText = await res.text();
+    if (isAuto && rawText === lastDataJson) return;
+    lastDataJson = rawText;
+
+    const data = JSON.parse(rawText);
     currentUser = data.user;
     selectedLocationIds = (data.location_ids || []).map(Number);
+    currentItems = data.items || [];
 
     document.getElementById("userBadge").textContent =
         `Signed in as ${currentUser.username} (${currentUser.role})`;
@@ -39,13 +55,13 @@ function renderLocationControls(locations) {
     const container = document.getElementById("locationControls");
     if (!container) return;
 
-    if (currentUser.role !== "manager") {
+    if (locations.length <= 1) {
         const locName = locations[0]?.name || "Unassigned";
         container.innerHTML = `<span>Location: <strong>${locName}</strong></span>`;
         return;
     }
 
-    const allChecked = locations.length > 0 && selectedLocationIds.length === locations.length;
+    const allChecked = selectedLocationIds.length === locations.length;
     container.innerHTML = `
         <span>Locations:</span>
         <label style="cursor:pointer;">
@@ -70,7 +86,7 @@ function renderLocationControls(locations) {
         cb.addEventListener("change", () => {
             const checked = Array.from(container.querySelectorAll(".loc-cb:checked")).map(c => Number(c.value));
             if (checked.length === 0) {
-                cb.checked = true; // Keep at least one location selected
+                cb.checked = true;
                 return;
             }
             selectedLocationIds = checked;
@@ -78,13 +94,16 @@ function renderLocationControls(locations) {
         });
     });
 }
+
 function renderAlerts(items) {
     const low = items.filter(i => parseFloat(i.quantity) <= parseFloat(i.low_threshold));
     const banner = document.getElementById("lowStockBanner");
     if (low.length > 0) {
         banner.style.display = "block";
         banner.innerHTML = `<strong>Low Stock Alert:</strong> ` +
-            low.map(i => `${i.name} (${i.quantity} ${i.unit}, threshold: ${i.low_threshold})`).join(" | ");
+            low.map(i =>
+                `[${i.location_name}] ${i.name} (${i.quantity} ${i.unit}, threshold: ${i.low_threshold})`
+            ).join(" | ");
     } else {
         banner.style.display = "none";
     }
@@ -160,6 +179,22 @@ function renderCharts(items, sales, costs) {
                     parseFloat(i.quantity) <= parseFloat(i.low_threshold) ? "#ef4444" : "#3b82f6"
                 )
             }]
+        },
+        options: {
+            plugins: {
+                tooltip: {
+                    callbacks: {
+                        title: (tooltipItems) => {
+                            const item = items[tooltipItems[0].dataIndex];
+                            return `${item.name} — ${item.location_name}`;
+                        },
+                        label: (ctx) => {
+                            const item = items[ctx.dataIndex];
+                            return `Current Quantity: ${ctx.parsed.y} ${item.unit}`;
+                        }
+                    }
+                }
+            }
         }
     });
 
@@ -202,9 +237,23 @@ function renderManagerPanel(users, locations) {
 
     const tbody = document.getElementById("usersBody");
     tbody.innerHTML = users.map(u => {
-        const locOptions = `<option value="">Unassigned</option>` + locations.map(l =>
-            `<option value="${l.id}" ${l.id == u.location_id ? "selected" : ""}>${l.name}</option>`
-        ).join("");
+        const assigned = (u.location_ids || (u.location_id ? [u.location_id] : [])).map(Number);
+        const selectedNames = locations
+            .filter(l => assigned.includes(Number(l.id)))
+            .map(l => l.name);
+        const summaryText = selectedNames.length ? selectedNames.join(", ") : "Unassigned";
+
+        const locCheckboxes = locations.map(l => `
+            <label style="display:flex; align-items:center; gap:6px; padding:4px 8px; cursor:pointer; white-space:nowrap;">
+                <input type="checkbox"
+                       class="user-loc-${u.id}"
+                       value="${l.id}"
+                       data-name="${l.name}"
+                       ${assigned.includes(Number(l.id)) ? "checked" : ""}
+                       onchange="updateLocSummary(${u.id})">
+                ${l.name}
+            </label>
+        `).join("") || `<div style="padding:4px 8px;"><em>No locations</em></div>`;
 
         return `<tr>
             <td>${u.username}</td>
@@ -216,14 +265,30 @@ function renderManagerPanel(users, locations) {
                 </select>
             </td>
             <td>
-                <select id="loc-${u.id}">${locOptions}</select>
+                <details class="loc-dropdown" style="position:relative; display:inline-block;">
+                    <summary id="loc-summary-${u.id}" style="cursor:pointer; padding:6px 10px; border:1px solid #ccc; border-radius:6px; list-style:none; min-width:160px;">
+                        ${summaryText} &#9662;
+                    </summary>
+                    <div style="position:absolute; z-index:20; background:#fff; color:#222; border:1px solid #ccc; border-radius:6px; padding:6px; margin-top:4px; box-shadow:0 4px 10px rgba(0,0,0,0.15); min-width:180px;">
+                        ${locCheckboxes}
+                    </div>
+                </details>
             </td>
-           <td>
-             <button class="bb-btn" type="button" onclick="saveUser(${u.id})">Save</button>
-             ${u.role === "employee" ? `<button class="bb-btn-reject" type="button" onclick="deleteUser(${u.id}, '${u.username}')">Remove</button>` : ""}
-         </td>
+            <td>
+                <button class="bb-btn" type="button" onclick="saveUser(${u.id})">Save</button>
+                ${u.role === "employee" ? `<button class="bb-btn-reject" type="button" onclick="deleteUser(${u.id}, '${u.username}')">Remove</button>` : ""}
+            </td>
         </tr>`;
     }).join("");
+}
+
+function updateLocSummary(userId) {
+    const checked = Array.from(document.querySelectorAll(`.user-loc-${userId}:checked`));
+    const names = checked.map(cb => cb.dataset.name);
+    const summary = document.getElementById(`loc-summary-${userId}`);
+    if (summary) {
+        summary.innerHTML = `${names.length ? names.join(", ") : "Unassigned"} &#9662;`;
+    }
 }
 
 async function postApi(action, payload) {
@@ -243,8 +308,10 @@ async function postApi(action, payload) {
 
 async function saveUser(userId) {
     const role = document.getElementById(`role-${userId}`).value;
-    const location_id = document.getElementById(`loc-${userId}`).value;
-    const ok = await postApi("update_user", { user_id: userId, role, location_id });
+    const location_ids = Array.from(document.querySelectorAll(`.user-loc-${userId}:checked`))
+        .map(cb => Number(cb.value));
+
+    const ok = await postApi("update_user", { user_id: userId, role, location_ids });
     if (ok) alert("User updated!");
 }
 
@@ -266,8 +333,6 @@ async function decideChange(changeId, decision) {
     await postApi("decide_change", { change_id: changeId, decision, reason });
 }
 
-
-
 document.getElementById("rangeSelect").addEventListener("change", () => {
     loadDashboard();
 });
@@ -283,7 +348,7 @@ document.getElementById("stockForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const ok = await postApi("request_change", {
         kind: "stock",
-        location_id: currentLocationId,
+        location_id: selectedLocationIds[0],
         item_id: document.getElementById("stockItem").value,
         delta: document.getElementById("stockDelta").value,
         note: document.getElementById("stockNote").value
@@ -295,7 +360,7 @@ document.getElementById("saleForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const ok = await postApi("request_change", {
         kind: "sale",
-        location_id: currentLocationId,
+        location_id: selectedLocationIds[0],
         item_id: document.getElementById("saleItem").value,
         qty: document.getElementById("saleQty").value,
         note: document.getElementById("saleNote").value
@@ -307,7 +372,7 @@ document.getElementById("newItemForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const ok = await postApi("request_change", {
         kind: "item",
-        location_id: currentLocationId,
+        location_id: selectedLocationIds[0],
         item_name: document.getElementById("newName").value,
         proposed_type: document.getElementById("newType").value,
         proposed_unit: document.getElementById("newUnit").value,
@@ -335,3 +400,8 @@ document.getElementById("themeToggle")?.addEventListener("click", () => {
 
 applyTheme(localStorage.getItem("bb_theme") === "light");
 loadDashboard();
+setInterval(() => {
+    if (!document.hidden) {
+        loadDashboard(true);
+    }
+}, 5000);
