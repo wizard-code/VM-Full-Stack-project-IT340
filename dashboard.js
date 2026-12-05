@@ -1,328 +1,407 @@
-(() => {
-    const API = '/api';   // proxy /api to the backend VM so cookies stay same-origin
-    const $ = (id) => document.getElementById(id);
-    const money = (n) => '$' + Number(n || 0).toFixed(2);
-    let me = null, locations = [], items = [];
+window.addEventListener("pageshow", async () => {
+    const res = await fetch("dashboard_api.php?action=data", { cache: "no-store" });
+    if (res.status === 401) {
+        window.location.replace("Loginpage.html");
+    }
+});
+let lastDataJson = "";
+let invChart = null;
+let salesChart = null;
+let costChart = null;
+let currentUser = null;
+let selectedLocationIds = [];
+let currentItems = [];
 
-    // ---------- helpers ----------
-    async function api(path, { method = 'GET', body } = {}) {
-        const res = await fetch(API + path, {
-            method,
-            credentials: 'include',
-            headers: body ? { 'Content-Type': 'application/json' } : {},
-            body: body ? JSON.stringify(body) : undefined,
-        });
-        if (res.status === 401) { location.href = 'Loginpage.html'; throw new Error('Login required'); }
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || 'Request failed');
-        return data;
+async function loadDashboard(isAuto = false) {
+    if (isAuto) {
+        const active = document.activeElement;
+        const isEditing = active && (active.tagName === "INPUT" || active.tagName === "SELECT");
+        const hasOpenDropdown = document.querySelector(".loc-dropdown[open]");
+        if (isEditing || hasOpenDropdown) return;
     }
 
-    // Builds DOM with text nodes only (never innerHTML), so stored data can't inject scripts
-    function el(tag, props = {}, ...kids) {
-        const n = document.createElement(tag);
-        for (const [k, v] of Object.entries(props)) {
-            if (k === 'class') n.className = v;
-            else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
-            else n.setAttribute(k, v);
-        }
-        for (const k of kids.flat()) n.append(k instanceof Node ? k : String(k));
-        return n;
+    const range = document.getElementById("rangeSelect").value;
+    const locParam = selectedLocationIds.join(",");
+    const url = `dashboard_api.php?action=data&location_ids=${encodeURIComponent(locParam)}&range=${encodeURIComponent(range)}`;
+
+    const res = await fetch(url, { cache: "no-store" });
+    if (res.status === 401) {
+        window.location.href = "Loginpage.html";
+        return;
     }
 
-    function say(text, isError = false) {
-        const m = $('msg');
-        m.textContent = text;
-        m.className = 'msg' + (isError ? ' error' : '');
-        m.hidden = !text;
-    }
-    const fail = (e) => say(e.message, true);
+    const rawText = await res.text();
+    if (isAuto && rawText === lastDataJson) return;
+    lastDataJson = rawText;
 
-    // query string: managers filter by the location dropdown; employees are scoped by the server
-    function q(extra) {
-        const p = [];
-        if (me.role === 'manager') p.push('location=' + encodeURIComponent($('loc').value));
-        if (extra) p.push(extra);
-        return p.length ? '?' + p.join('&') : '';
-    }
+    const data = JSON.parse(rawText);
+    currentUser = data.user;
+    selectedLocationIds = (data.location_ids || []).map(Number);
+    currentItems = data.items || [];
 
-    // ---------- charts (plain SVG, no library) ----------
-    const NS = 'http://www.w3.org/2000/svg';
-    function s(tag, attrs = {}, style = {}) {
-        const n = document.createElementNS(NS, tag);
-        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-        Object.assign(n.style, style);
-        return n;
-    }
-    const short = (t) => (t.length > 9 ? t.slice(0, 8) + '…' : t);
+    document.getElementById("userBadge").textContent =
+        `Signed in as ${currentUser.username} (${currentUser.role})`;
 
-    function drawBars(host, data) {
-        host.replaceChildren();
-        if (!data.length) return host.append(el('p', { class: 'empty' }, 'No data yet.'));
-        const W = 600, H = 240, L = 40, B = 36, T = 16;
-        const max = Math.max(...data.map((d) => d.value), 1);
-        const bw = (W - L) / data.length;
-        const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', role: 'img', 'aria-label': 'Bar chart' });
-        svg.append(s('line', { x1: L, y1: H - B, x2: W, y2: H - B, class: 'axis' }));
-        const top = s('text', { x: 0, y: T + 4 }); top.textContent = String(Math.round(max * 100) / 100);
-        svg.append(top);
-        data.forEach((d, i) => {
-            const h = (d.value / max) * (H - B - T);
-            const x = L + i * bw + bw * 0.15;
-            const bar = s('rect', { x, y: H - B - h, width: bw * 0.7, height: h, rx: 3 },
-                          { fill: d.warn ? '#B5513C' : 'var(--accent)' });
-            bar.append(s('title')); bar.lastChild.textContent = `${d.label}: ${d.value}`;
-            const lab = s('text', { x: x + bw * 0.35, y: H - B + 16, 'text-anchor': 'middle' });
-            lab.textContent = short(d.label);
-            svg.append(bar, lab);
-        });
-        host.append(svg);
+    renderLocationControls(data.locations || []);
+    renderAlerts(data.items);
+    renderInventoryTable(data.items);
+    populateItemDropdowns(data.items);
+    renderPendingTable(data.pending);
+    renderCharts(data.items, data.sales, data.costs);
+    renderManagerPanel(data.users || [], data.locations || []);
+}
+
+function renderLocationControls(locations) {
+    const container = document.getElementById("locationControls");
+    if (!container) return;
+
+    if (locations.length <= 1) {
+        const locName = locations[0]?.name || "Unassigned";
+        container.innerHTML = `<span>Location: <strong>${locName}</strong></span>`;
+        return;
     }
 
-    function drawLine(host, data) {
-        host.replaceChildren();
-        if (!data.length) return host.append(el('p', { class: 'empty' }, 'No data yet.'));
-        const W = 600, H = 240, L = 40, B = 36, T = 16;
-        const max = Math.max(...data.map((d) => d.value), 1);
-        const step = data.length > 1 ? (W - L - 20) / (data.length - 1) : 0;
-        const pt = (d, i) => [L + 10 + i * step, H - B - (d.value / max) * (H - B - T)];
-        const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', role: 'img', 'aria-label': 'Line chart' });
-        svg.append(s('line', { x1: L, y1: H - B, x2: W, y2: H - B, class: 'axis' }));
-        const top = s('text', { x: 0, y: T + 4 }); top.textContent = String(Math.round(max * 100) / 100);
-        svg.append(top);
-        svg.append(s('polyline', { points: data.map((d, i) => pt(d, i).join(',')).join(' '), fill: 'none', 'stroke-width': 2.5 },
-                     { stroke: 'var(--accent)' }));
-        data.forEach((d, i) => {
-            const [x, y] = pt(d, i);
-            const c = s('circle', { cx: x, cy: y, r: 4 }, { fill: 'var(--accent)' });
-            c.append(s('title')); c.lastChild.textContent = `${d.label}: ${d.value}`;
-            svg.append(c);
-            if (data.length <= 8 || i === 0 || i === data.length - 1) {
-                const lab = s('text', { x, y: H - B + 16, 'text-anchor': 'middle' });
-                lab.textContent = d.label;
-                svg.append(lab);
-            }
-        });
-        host.append(svg);
-    }
+    const allChecked = selectedLocationIds.length === locations.length;
+    container.innerHTML = `
+        <span>Locations:</span>
+        <label style="cursor:pointer;">
+            <input type="checkbox" id="locAll" ${allChecked ? "checked" : ""}> All
+        </label>
+        ${locations.map(l => `
+            <label style="cursor:pointer;">
+                <input type="checkbox" class="loc-cb" value="${l.id}" ${selectedLocationIds.includes(Number(l.id)) ? "checked" : ""}>
+                ${l.name}
+            </label>
+        `).join("")}
+    `;
 
-    // ---------- loaders ----------
-    async function loadStats() {
-        const st = await api('/reports/stats' + q());
-        $('sLow').textContent = st.lowStock;
-        $('sPending').textContent = st.pending;
-        $('sSales').textContent = money(st.sales30d);
-        if (me.role === 'manager') $('sCosts').textContent = money(st.costs30d);
-    }
-
-    async function loadStock() {
-        const rows = await api('/reports/stock' + q());
-        drawBars($('stockChart'), rows.map((r) => ({ label: r.name, value: r.quantity, warn: r.quantity <= r.lowThreshold })));
-    }
-
-    async function loadSales() {
-        const rows = await api('/reports/sales' + q('period=' + $('salesPeriod').value));
-        drawLine($('salesChart'), rows.map((r) => ({ label: r.period, value: r.total })));
-    }
-
-    async function loadCosts() {
-        if (me.role !== 'manager') return;
-        const rows = await api('/reports/costs' + q('period=' + $('costPeriod').value));
-        drawBars($('costChart'), rows.map((r) => ({ label: r.period, value: r.total })));
-    }
-
-    async function loadItems() {
-        items = await api('/items' + q());
-        const t = $('itemsTable');
-        const mgr = me.role === 'manager';
-        const num = (v, label) => el('input', { type: 'number', min: '0', step: 'any', value: v ?? '', 'aria-label': label, style: 'width:84px' });
-        const head = ['Item', 'Type', 'Quantity', 'Low at', ...(mgr ? ['Cost / unit'] : []), 'Price', 'Status', ...(mgr ? [''] : [])];
-        t.replaceChildren(
-            el('thead', {}, el('tr', {}, head.map((h) => el('th', {}, h)))),
-            el('tbody', {}, items.map((i) => {
-                const low = mgr ? num(i.lowThreshold, 'Low-stock level') : null;
-                const cost = mgr ? num(i.costPerUnit, 'Cost per unit') : null;
-                const price = mgr && i.type === 'product' ? num(i.price, 'Price') : null;
-                const save = async () => {
-                    try {
-                        await api('/items/' + i._id, { method: 'PATCH',
-                            body: { lowThreshold: Number(low.value), costPerUnit: Number(cost.value), ...(price ? { price: Number(price.value) } : {}) } });
-                        say('Saved.'); await refresh();
-                    } catch (e) { fail(e); }
-                };
-                return el('tr', {},
-                    el('td', {}, i.name),
-                    el('td', {}, i.type === 'material' ? 'Raw material' : 'Product'),
-                    el('td', {}, `${i.quantity} ${i.unit}`),
-                    el('td', {}, mgr ? low : i.lowThreshold),
-                    ...(mgr ? [el('td', {}, cost)] : []),
-                    el('td', {}, mgr ? (price || '–') : (i.price != null ? money(i.price) : '–')),
-                    el('td', { class: i.low ? 'low' : '' }, i.low ? 'Low stock' : 'OK'),
-                    ...(mgr ? [el('td', {}, el('button', { type: 'button', class: 'ghost', onclick: save }, 'Save'))] : [])
-                );
-            }))
-        );
-        if (!items.length) t.append(el('caption', { class: 'empty' }, 'No items yet. Add one below.'));
-        fillItemSelect();
-    }
-
-    function fillItemSelect() {
-        // suggestions only; the person can type any name
-        $('itemList').replaceChildren(...items.map((i) => el('option', { value: i.name })));
-    }
-
-    async function loadChanges() {
-        const mgr = me.role === 'manager';
-        $('changesTitle').textContent = mgr ? 'Changes (approvals)' : 'My submitted changes';
-        const rows = await api('/changes' + q());
-        const t = $('changesTable');
-        const act = (id, what) => async () => {
-            try { await api(`/changes/${id}/${what}`, { method: 'POST' }); say(what === 'approve' ? 'Approved and applied.' : 'Rejected.'); await refresh(); }
-            catch (e) { fail(e); await refresh(); }
-        };
-        t.replaceChildren(
-            el('thead', {}, el('tr', {}, ['Item', 'Type', 'Amount', 'By', 'Date', 'Status', ''].map((h) => el('th', {}, h)))),
-            el('tbody', {}, rows.map((c) => el('tr', {},
-                el('td', {}, c.itemName),
-                el('td', {}, { sale: 'Sale', stock: 'Stock', item: 'New item' }[c.kind]),
-                el('td', {}, c.kind === 'item' ? `${c.proposed.quantity} ${c.proposed.unit}`
-                    : c.kind === 'sale' ? `−${c.qty}` : (c.delta > 0 ? `+${c.delta}` : c.delta)),
-                el('td', {}, c.requestedByName),
-                el('td', {}, new Date(c.createdAt).toLocaleDateString()),
-                el('td', {}, c.status + (c.reason ? ` (${c.reason})` : '')),
-                el('td', {}, mgr && c.status === 'pending'
-                    ? [el('button', { type: 'button', onclick: act(c._id, 'approve') }, 'Approve'), ' ',
-                       el('button', { type: 'button', class: 'ghost', onclick: act(c._id, 'reject') }, 'Reject')]
-                    : '')
-            )))
-        );
-        if (!rows.length) t.append(el('caption', { class: 'empty' }, 'Nothing here yet.'));
-    }
-
-    async function refresh() {
-        await Promise.all([loadStats(), loadStock(), loadSales(), loadCosts(), loadItems(), loadChanges()]);
-    }
-
-    // ---------- entry rows ----------
-    const MAX_ROWS = 25;
-    const numOrUndef = (inp) => (inp.value === '' ? undefined : Number(inp.value));
-
-    function dropRow(row, hostId, make) {
-        row.remove();
-        if (!$(hostId).children.length) $(hostId).append(make());
-    }
-
-    function changeRow() {
-        const kind = el('select', { 'aria-label': 'Type' }, el('option', { value: 'stock' }, 'Stock change'), el('option', { value: 'sale' }, 'Sale'));
-        const name = el('input', { type: 'text', list: 'itemList', autocomplete: 'off', maxlength: '60', placeholder: 'Item name', 'aria-label': 'Item name', class: 'grow' });
-        const amount = el('input', { type: 'number', step: 'any', placeholder: '+ add / − remove', 'aria-label': 'Amount' });
-        const note = el('input', { type: 'text', maxlength: '200', placeholder: 'Note (optional)', 'aria-label': 'Note', class: 'grow' });
-        kind.addEventListener('change', () => { amount.placeholder = kind.value === 'sale' ? 'Qty sold' : '+ add / − remove'; });
-        const row = el('div', { class: 'entry' }, kind, name, amount, note,
-            el('button', { type: 'button', class: 'ghost', 'aria-label': 'Remove row', onclick: () => dropRow(row, 'changeRows', changeRow) }, 'Remove'));
-        row._f = { kind, name, amount, note };
-        return row;
-    }
-
-    function itemRow() {
-        const name = el('input', { type: 'text', maxlength: '60', placeholder: 'Item name', 'aria-label': 'Item name', class: 'grow' });
-        const type = el('select', { 'aria-label': 'Type' }, el('option', { value: 'material' }, 'Raw material'), el('option', { value: 'product' }, 'Product'));
-        const unit = el('input', { type: 'text', maxlength: '20', placeholder: 'Unit (kg, pcs)', 'aria-label': 'Unit', style: 'width:110px' });
-        const qty = el('input', { type: 'number', min: '0', step: 'any', placeholder: 'Start qty', 'aria-label': 'Starting quantity' });
-        const cost = el('input', { type: 'number', min: '0', step: 'any', placeholder: 'Cost / unit', 'aria-label': 'Cost per unit' });
-        const price = el('input', { type: 'number', min: '0', step: 'any', placeholder: 'Price', 'aria-label': 'Price' });
-        price.disabled = true;
-        type.addEventListener('change', () => { price.disabled = type.value !== 'product'; if (price.disabled) price.value = ''; });
-        const row = el('div', { class: 'entry' }, name, type, unit, qty, cost, price,
-            el('button', { type: 'button', class: 'ghost', 'aria-label': 'Remove row', onclick: () => dropRow(row, 'addRows', itemRow) }, 'Remove'));
-        row._f = { name, type, unit, qty, cost, price };
-        return row;
-    }
-
-    function addRow(hostId, make, btnId) {
-        const host = $(hostId);
-        if (host.children.length >= MAX_ROWS) return say(`Up to ${MAX_ROWS} rows at a time.`, true);
-        host.append(make());
-        host.lastChild._f.name.focus();
-    }
-
-    // Sends each row as its own request; rows that succeed are removed, failed rows stay with a reason
-    async function submitRows(hostId, make, build) {
-        const rows = [...$(hostId).children];
-        let ok = 0, skipped = 0;
-        const errs = [];
-        for (let n = 0; n < rows.length; n++) {
-            const row = rows[n];
-            const built = build(row._f);
-            if (built === null) { skipped++; continue; }          // blank row
-            if (built.error) { errs.push(`Row ${n + 1}: ${built.error}`); continue; }
-            try { await api('/changes', { method: 'POST', body: built.body }); ok++; row.remove(); }
-            catch (e) { errs.push(`Row ${n + 1}: ${e.message}`); }
-        }
-        if (!$(hostId).children.length) $(hostId).append(make());
-        if (!ok && !errs.length) return say('Nothing to submit. Fill in at least one row.', true);
-        say([ok ? `${ok} submitted for manager approval.` : '', ...errs].filter(Boolean).join(' '), errs.length > 0);
-        await Promise.all([loadChanges(), loadStats()]);
-    }
-
-    function buildChange(f) {
-        const typed = f.name.value.trim();
-        if (!typed && f.amount.value === '') return null;
-        const kind = f.kind.value;
-        const matches = items.filter((i) => i.name.toLowerCase() === typed.toLowerCase() && (kind !== 'sale' || i.type === 'product'));
-        if (!matches.length) return { error: `no ${kind === 'sale' ? 'product' : 'item'} named "${typed}" (add it in "Add a new item")` };
-        if (matches.length > 1) return { error: 'several locations have that item, pick one location first' };
-        const n = Number(f.amount.value);
-        if (f.amount.value === '' || !Number.isFinite(n) || n === 0) return { error: 'enter an amount' };
-        const body = { kind, itemId: matches[0]._id, note: f.note.value };
-        if (kind === 'stock') body.delta = n; else body.qty = n;
-        return { body };
-    }
-
-    function buildItem(f) {
-        const name = f.name.value.trim();
-        if (!name && !f.unit.value.trim()) return null;
-        if (!name) return { error: 'enter a name' };
-        if (!f.unit.value.trim()) return { error: 'enter a unit' };
-        if (me.role === 'manager' && $('loc').value === 'all') return { error: 'pick a specific location first' };
-        const body = { kind: 'item', name, type: f.type.value, unit: f.unit.value,
-                       quantity: numOrUndef(f.qty), costPerUnit: numOrUndef(f.cost) };
-        if (f.type.value === 'product') body.price = numOrUndef(f.price);
-        if (me.role === 'manager') body.locationId = $('loc').value;
-        return { body };
-    }
-
-    // ---------- events ----------
-    $('loc').addEventListener('change', () => refresh().catch(fail));
-    $('salesPeriod').addEventListener('change', () => loadSales().catch(fail));
-    $('costPeriod').addEventListener('change', () => loadCosts().catch(fail));
-    $('addChangeRow').addEventListener('click', () => addRow('changeRows', changeRow));
-    $('addItemRow').addEventListener('click', () => addRow('addRows', itemRow));
-    $('changeForm').addEventListener('submit', (e) => { e.preventDefault(); submitRows('changeRows', changeRow, buildChange).catch(fail); });
-    $('addForm').addEventListener('submit', (e) => { e.preventDefault(); submitRows('addRows', itemRow, buildItem).catch(fail); });
-    $('changeRows').append(changeRow());
-    $('addRows').append(itemRow());
-
-    $('logout').addEventListener('click', async () => {
-        try { await api('/auth/logout', { method: 'POST' }); } catch (_) { /* ignore */ }
-        location.href = 'Loginpage.html';
+    document.getElementById("locAll")?.addEventListener("change", (e) => {
+        selectedLocationIds = e.target.checked
+            ? locations.map(l => Number(l.id))
+            : (locations[0] ? [Number(locations[0].id)] : []);
+        loadDashboard();
     });
 
-    // ---------- start ----------
-    (async () => {
-        try {
-            me = await api('/auth/me');
-            $('who').textContent = `${me.username} (${me.role})`;
-            if (me.role === 'manager') {
-                locations = await api('/locations');
-                $('loc').replaceChildren(el('option', { value: 'all' }, 'All locations'),
-                    ...locations.map((l) => el('option', { value: l._id }, l.name)));
-                $('loc').hidden = false; $('locLabel').hidden = false;
-                $('costCard').hidden = false; $('costPanel').hidden = false;
-            } else if (!me.locationId) {
-                say('No location assigned yet. Ask a manager to assign you one.', true);
+    container.querySelectorAll(".loc-cb").forEach(cb => {
+        cb.addEventListener("change", () => {
+            const checked = Array.from(container.querySelectorAll(".loc-cb:checked")).map(c => Number(c.value));
+            if (checked.length === 0) {
+                cb.checked = true;
+                return;
             }
-            await refresh();
-        } catch (e) { fail(e); }
-    })();
-})();
+            selectedLocationIds = checked;
+            loadDashboard();
+        });
+    });
+}
+
+function renderAlerts(items) {
+    const low = items.filter(i => parseFloat(i.quantity) <= parseFloat(i.low_threshold));
+    const banner = document.getElementById("lowStockBanner");
+    if (low.length > 0) {
+        banner.style.display = "block";
+        banner.innerHTML = `<strong>Low Stock Alert:</strong> ` +
+            low.map(i =>
+                `[${i.location_name}] ${i.name} (${i.quantity} ${i.unit}, threshold: ${i.low_threshold})`
+            ).join(" | ");
+    } else {
+        banner.style.display = "none";
+    }
+}
+
+function renderInventoryTable(items) {
+    const isManager = currentUser.role === "manager";
+    const tbody = document.getElementById("inventoryBody");
+    tbody.innerHTML = items.map(i => {
+        const isLow = parseFloat(i.quantity) <= parseFloat(i.low_threshold);
+        const thresholdCell = isManager
+            ? `<input type="number" step="0.01" min="0" value="${i.low_threshold}" style="width:70px;" onchange="updateThreshold(${i.id}, this.value)">`
+            : i.low_threshold;
+
+        return `<tr class="${isLow ? "low-row" : ""}">
+            <td>${i.name}</td>
+            <td>${i.type}</td>
+            <td>${i.quantity} ${i.unit}</td>
+            <td>${thresholdCell}</td>
+            <td>$${parseFloat(i.cost_per_unit).toFixed(2)}</td>
+            <td>${i.price !== null ? "$" + parseFloat(i.price).toFixed(2) : "-"}</td>
+        </tr>`;
+    }).join("") || `<tr><td colspan="6">No items at this location yet.</td></tr>`;
+}
+
+function populateItemDropdowns(items) {
+    const stockSel = document.getElementById("stockItem");
+    stockSel.innerHTML = items.map(i => `<option value="${i.id}">${i.name} (${i.type})</option>`).join("");
+
+    const products = items.filter(i => i.type === "product");
+    const saleSel = document.getElementById("saleItem");
+    saleSel.innerHTML = products.map(i => `<option value="${i.id}">${i.name} ($${parseFloat(i.price || 0).toFixed(2)})</option>`).join("");
+}
+
+function renderPendingTable(pending) {
+    const isManager = currentUser.role === "manager";
+    const tbody = document.getElementById("pendingBody");
+    tbody.innerHTML = pending.map(c => {
+        let details = "";
+        if (c.kind === "stock") details = `Delta: ${c.delta > 0 ? "+" : ""}${c.delta}`;
+        else if (c.kind === "sale") details = `Qty Sold: ${c.qty}`;
+        else if (c.kind === "item") details = `${c.proposed_type}, Qty: ${c.proposed_qty} ${c.proposed_unit}, Cost: $${c.proposed_cost}`;
+
+        const actions = isManager
+            ? `<button class="bb-btn-approve" onclick="decideChange(${c.id}, 'approved')">Approve</button>
+               <button class="bb-btn-reject" onclick="decideChange(${c.id}, 'rejected')">Reject</button>`
+            : `<em>Awaiting Manager</em>`;
+
+        return `<tr>
+            <td>${c.kind.toUpperCase()}</td>
+            <td>${c.item_name}</td>
+            <td>${details}</td>
+            <td>${c.requested_by_name}</td>
+            <td>${c.note || ""}</td>
+            <td>${actions}</td>
+        </tr>`;
+    }).join("") || `<tr><td colspan="6">No pending requests.</td></tr>`;
+}
+
+function renderCharts(items, sales, costs) {
+    if (invChart) invChart.destroy();
+    if (salesChart) salesChart.destroy();
+    if (costChart) costChart.destroy();
+
+    invChart = new Chart(document.getElementById("inventoryChart"), {
+        type: "bar",
+        data: {
+            labels: items.map(i => i.name),
+            datasets: [{
+                label: "Current Quantity",
+                data: items.map(i => parseFloat(i.quantity)),
+                backgroundColor: items.map(i =>
+                    parseFloat(i.quantity) <= parseFloat(i.low_threshold) ? "#ef4444" : "#3b82f6"
+                )
+            }]
+        },
+        options: {
+            plugins: {
+                tooltip: {
+                    callbacks: {
+                        title: (tooltipItems) => {
+                            const item = items[tooltipItems[0].dataIndex];
+                            return `${item.name} — ${item.location_name}`;
+                        },
+                        label: (ctx) => {
+                            const item = items[ctx.dataIndex];
+                            return `Current Quantity: ${ctx.parsed.y} ${item.unit}`;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    salesChart = new Chart(document.getElementById("salesChart"), {
+        type: "line",
+        data: {
+            labels: sales.map(s => s.day),
+            datasets: [{
+                label: "Revenue ($)",
+                data: sales.map(s => parseFloat(s.total)),
+                borderColor: "#16a34a",
+                tension: 0.25,
+                fill: false
+            }]
+        }
+    });
+
+    costChart = new Chart(document.getElementById("costChart"), {
+        type: "bar",
+        data: {
+            labels: costs.map(c => c.day),
+            datasets: [{
+                label: "Spending ($)",
+                data: costs.map(c => parseFloat(c.total)),
+                backgroundColor: "#f59e0b"
+            }]
+        }
+    });
+}
+
+function renderManagerPanel(users, locations) {
+    const panel = document.getElementById("managerPanel");
+    if (!panel) return;
+
+    if (currentUser.role !== "manager") {
+        panel.style.display = "none";
+        return;
+    }
+    panel.style.display = "block";
+
+    const tbody = document.getElementById("usersBody");
+    tbody.innerHTML = users.map(u => {
+        const assigned = (u.location_ids || (u.location_id ? [u.location_id] : [])).map(Number);
+        const selectedNames = locations
+            .filter(l => assigned.includes(Number(l.id)))
+            .map(l => l.name);
+        const summaryText = selectedNames.length ? selectedNames.join(", ") : "Unassigned";
+
+        const locCheckboxes = locations.map(l => `
+            <label style="display:flex; align-items:center; gap:6px; padding:4px 8px; cursor:pointer; white-space:nowrap;">
+                <input type="checkbox"
+                       class="user-loc-${u.id}"
+                       value="${l.id}"
+                       data-name="${l.name}"
+                       ${assigned.includes(Number(l.id)) ? "checked" : ""}
+                       onchange="updateLocSummary(${u.id})">
+                ${l.name}
+            </label>
+        `).join("") || `<div style="padding:4px 8px;"><em>No locations</em></div>`;
+
+        return `<tr>
+            <td>${u.username}</td>
+            <td>${u.email}</td>
+            <td>
+                <select id="role-${u.id}">
+                    <option value="employee" ${u.role === "employee" ? "selected" : ""}>Employee</option>
+                    <option value="manager" ${u.role === "manager" ? "selected" : ""}>Manager</option>
+                </select>
+            </td>
+            <td>
+                <details class="loc-dropdown" style="position:relative; display:inline-block;">
+                    <summary id="loc-summary-${u.id}" style="cursor:pointer; padding:6px 10px; border:1px solid #ccc; border-radius:6px; list-style:none; min-width:160px;">
+                        ${summaryText} &#9662;
+                    </summary>
+                    <div style="position:absolute; z-index:20; background:#fff; color:#222; border:1px solid #ccc; border-radius:6px; padding:6px; margin-top:4px; box-shadow:0 4px 10px rgba(0,0,0,0.15); min-width:180px;">
+                        ${locCheckboxes}
+                    </div>
+                </details>
+            </td>
+            <td>
+                <button class="bb-btn" type="button" onclick="saveUser(${u.id})">Save</button>
+                ${u.role === "employee" ? `<button class="bb-btn-reject" type="button" onclick="deleteUser(${u.id}, '${u.username}')">Remove</button>` : ""}
+            </td>
+        </tr>`;
+    }).join("");
+}
+
+function updateLocSummary(userId) {
+    const checked = Array.from(document.querySelectorAll(`.user-loc-${userId}:checked`));
+    const names = checked.map(cb => cb.dataset.name);
+    const summary = document.getElementById(`loc-summary-${userId}`);
+    if (summary) {
+        summary.innerHTML = `${names.length ? names.join(", ") : "Unassigned"} &#9662;`;
+    }
+}
+
+async function postApi(action, payload) {
+    const res = await fetch(`dashboard_api.php?action=${encodeURIComponent(action)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+        alert(data.error || "Request failed");
+        return false;
+    }
+    await loadDashboard();
+    return true;
+}
+
+async function saveUser(userId) {
+    const role = document.getElementById(`role-${userId}`).value;
+    const location_ids = Array.from(document.querySelectorAll(`.user-loc-${userId}:checked`))
+        .map(cb => Number(cb.value));
+
+    const ok = await postApi("update_user", { user_id: userId, role, location_ids });
+    if (ok) alert("User updated!");
+}
+
+async function deleteUser(userId, username) {
+    if (!confirm(`Remove employee "${username}"? This cannot be undone.`)) return;
+    const ok = await postApi("delete_user", { user_id: userId });
+    if (ok) alert(`${username} has been removed.`);
+}
+
+async function updateThreshold(itemId, low_threshold) {
+    await postApi("update_threshold", { item_id: itemId, low_threshold });
+}
+
+async function decideChange(changeId, decision) {
+    let reason = "";
+    if (decision === "rejected") {
+        reason = prompt("Reason for rejection (optional):") || "";
+    }
+    await postApi("decide_change", { change_id: changeId, decision, reason });
+}
+
+document.getElementById("rangeSelect").addEventListener("change", () => {
+    loadDashboard();
+});
+
+document.getElementById("locationForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const nameInput = document.getElementById("newLocationName");
+    const ok = await postApi("add_location", { name: nameInput.value });
+    if (ok) nameInput.value = "";
+});
+
+document.getElementById("stockForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ok = await postApi("request_change", {
+        kind: "stock",
+        location_id: selectedLocationIds[0],
+        item_id: document.getElementById("stockItem").value,
+        delta: document.getElementById("stockDelta").value,
+        note: document.getElementById("stockNote").value
+    });
+    if (ok) e.target.reset();
+});
+
+document.getElementById("saleForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ok = await postApi("request_change", {
+        kind: "sale",
+        location_id: selectedLocationIds[0],
+        item_id: document.getElementById("saleItem").value,
+        qty: document.getElementById("saleQty").value,
+        note: document.getElementById("saleNote").value
+    });
+    if (ok) e.target.reset();
+});
+
+document.getElementById("newItemForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ok = await postApi("request_change", {
+        kind: "item",
+        location_id: selectedLocationIds[0],
+        item_name: document.getElementById("newName").value,
+        proposed_type: document.getElementById("newType").value,
+        proposed_unit: document.getElementById("newUnit").value,
+        proposed_qty: document.getElementById("newQty").value,
+        proposed_cost: document.getElementById("newCost").value,
+        proposed_price: document.getElementById("newPrice").value
+    });
+    if (ok) e.target.reset();
+});
+
+function applyTheme(isLight) {
+    document.body.classList.toggle("light-theme", isLight);
+    const btn = document.getElementById("themeToggle");
+    if (btn) btn.textContent = isLight ? "Dark Mode" : "Light Mode";
+    Chart.defaults.color = isLight ? "#2c1a10" : "#f5e6cc";
+    Chart.defaults.borderColor = isLight ? "rgba(44, 26, 16, 0.15)" : "rgba(245, 230, 204, 0.15)";
+}
+
+document.getElementById("themeToggle")?.addEventListener("click", () => {
+    const isLight = !document.body.classList.contains("light-theme");
+    localStorage.setItem("bb_theme", isLight ? "light" : "dark");
+    applyTheme(isLight);
+    loadDashboard();
+});
+
+applyTheme(localStorage.getItem("bb_theme") === "light");
+loadDashboard();
+setInterval(() => {
+    if (!document.hidden) {
+        loadDashboard(true);
+    }
+}, 5000);

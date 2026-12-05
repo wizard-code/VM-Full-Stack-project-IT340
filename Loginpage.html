@@ -1,39 +1,53 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    <meta charset="utf-8">
     <title>Login site</title>
+    <script>
+        (() => { const t = localStorage.getItem('theme'); if (t) document.documentElement.setAttribute('data-theme', t); })();
+    </script>
     <link href="theme.css" rel="stylesheet">
     <link href="index.css" rel="stylesheet">
-    <script>
-    const t = localStorage.getItem('theme');
-    if (t) document.documentElement.setAttribute('data-theme', t);
-</script>
 </head>
 <body>
     <header><h1 id="title">BakeBoard</h1></header>
     <main>
-        <h1>Login</h1>
-        <form method="post" onsubmit="return check()">
+        <h1 id="form-heading">Login</h1>
+
+        <form method="post" action="Login.php" id="login-form">
             <div class="fields">
                 <label for="UnameOrEmail">Username/Email</label>
-                <input type="text" id="UnameOrEmail" name="UnameOrEmail">
+                <input type="text" id="UnameOrEmail" name="UnameOrEmail" required>
 
                 <label for="pwd">Password</label>
                 <div class="pwd-row">
-                    <input type="password" id="pwd" name="pwd">
+                    <input type="password" id="pwd" name="pwd" required>
                     <img id="eye" src="media/eye_closed.png" alt="Show password">
                 </div>
 
                 <div class="buttons">
-                    <input id="sub" type="submit">
-                    <input type="reset">
+                    <input id="sub" type="submit" value="Login">
                 </div>
 
-                <a id="forgot" href="forgotPassword.html">Forgot Password</a>
+                <p><a id="forgot" href="forgotPassword.html">Forgot Password?</a></p>
+                <a id="signup" href="Signup.html"><span>No Account?</span> <u>Sign up</u></a>
+            </div>
+        </form>
+
+        <form id="twofa-form" style="display: none;">
+            <div class="fields">
+                <label for="otp">Enter the 6-digit code sent to your email</label>
+                <input type="text" id="otp" name="otp" maxlength="6" pattern="\d{6}" inputmode="numeric" required>
+
+                <div class="buttons">
+                    <input id="verify-btn" type="submit" value="Verify Code">
+                </div>
+
+                <p><a href="Loginpage.html">Back to Login</a></p>
             </div>
         </form>
     </main>
-    <script src="index.js"></script>
+    <script src="login.js"></script>
     <script src="theme.js"></script>
 </body>
 </html>
