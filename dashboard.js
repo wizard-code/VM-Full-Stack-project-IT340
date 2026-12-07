@@ -49,6 +49,8 @@ async function loadDashboard(isAuto = false) {
     renderPendingTable(data.pending);
     renderCharts(data.items, data.sales, data.costs);
     renderManagerPanel(data.users || [], data.locations || []);
+    renderRejectedAlerts(data.rejected || []);
+    renderAlerts(data.items);
 }
 
 function renderLocationControls(locations) {
@@ -382,6 +384,38 @@ document.getElementById("newItemForm").addEventListener("submit", async (e) => {
     });
     if (ok) e.target.reset();
 });
+function renderRejectedAlerts(rejected) {
+    const banner = document.getElementById("rejectedBanner");
+    if (!banner) return;
+
+    const dismissed = JSON.parse(localStorage.getItem("bb_dismissed_rejections") || "[]");
+    const visible = rejected.filter(r => !dismissed.includes(Number(r.id)));
+
+    if (visible.length === 0) {
+        banner.style.display = "none";
+        return;
+    }
+
+    banner.style.display = "block";
+    banner.innerHTML = visible.map(r => `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin:4px 0;">
+            <span>
+                <strong>Request Rejected:</strong> [${r.location_name}] ${r.kind.toUpperCase()} — ${r.item_name}
+                | <strong>Reason:</strong> ${r.reason || "No reason provided"}
+            </span>
+            <button type="button" class="bb-btn-reject" style="padding:2px 8px;" onclick="dismissRejection(${r.id})">Dismiss</button>
+        </div>
+    `).join("");
+}
+
+function dismissRejection(id) {
+    const dismissed = JSON.parse(localStorage.getItem("bb_dismissed_rejections") || "[]");
+    if (!dismissed.includes(id)) {
+        dismissed.push(id);
+        localStorage.setItem("bb_dismissed_rejections", JSON.stringify(dismissed));
+    }
+    loadDashboard();
+}
 
 function applyTheme(isLight) {
     document.body.classList.toggle("light-theme", isLight);
