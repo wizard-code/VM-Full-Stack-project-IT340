@@ -177,6 +177,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && $action === 'data') {
         }
     }
 
+    // Recent rejected requests for the logged-in user
+    $rejected = [];
+    $stmt = $conn->prepare("
+        SELECT c.id, c.kind, c.item_name, c.reason, c.decided_at, l.name AS location_name
+        FROM changes c
+        JOIN locations l ON c.location_id = l.id
+        WHERE c.requested_by = ? AND c.status = 'rejected'
+        ORDER BY c.decided_at DESC
+        LIMIT 5
+    ");
+    $stmt->bind_param("i", $userId);
+    $stmt->execute();
+    $res = $stmt->get_result();
+    while ($row = $res->fetch_assoc()) {
+        $rejected[] = $row;
+    }
+    $stmt->close();
+
     echo json_encode([
         'user'         => ['id' => $userId, 'username' => $username, 'role' => $role, 'location_id' => $userLocationId],
         'location_ids' => $selectedIds,
@@ -185,6 +203,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && $action === 'data') {
         'sales'        => $sales,
         'costs'        => $costs,
         'pending'      => $pending,
+        'rejected'     => $rejected,
         'users'        => $users
     ]);
     exit;
