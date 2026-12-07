@@ -50,7 +50,6 @@ async function loadDashboard(isAuto = false) {
     renderCharts(data.items, data.sales, data.costs);
     renderManagerPanel(data.users || [], data.locations || []);
     renderRejectedAlerts(data.rejected || []);
-    renderAlerts(data.items);
 }
 
 function renderLocationControls(locations) {
