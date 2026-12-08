@@ -370,15 +370,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $change['proposed_price']
                     );
                     $stmt->execute();
+                    $newItemId = $conn->insert_id;
                     $stmt->close();
+
+                    // Record initial raw material spending
+                    if ($change['proposed_type'] === 'material') {
+                        $amount = (float)$change['proposed_qty'] * (float)$change['proposed_cost'];
+                        if ($amount > 0) {
+                            $stmt = $conn->prepare("
+                                INSERT INTO costs (item_id, item_name, location_id, amount, incurred_at, change_id)
+                                VALUES (?, ?, ?, ?, NOW(), ?)
+                            ");
+                            $stmt->bind_param("isidi", $newItemId, $change['item_name'], $locId, $amount, $changeId);
+                            $stmt->execute();
+                            $stmt->close();
+                        }
+                    }
                 } elseif ($kind === 'stock') {
                     $itemId = (int)$change['item_id'];
                     $delta  = (float)$change['delta'];
+
+                    $stmt = $conn->prepare("SELECT type, cost_per_unit FROM items WHERE id = ? AND location_id = ?");
+                    $stmt->bind_param("ii", $itemId, $locId);
+                    $stmt->execute();
+                    $iRow = $stmt->get_result()->fetch_assoc();
+                    $stmt->close();
+
                     $stmt = $conn->prepare("UPDATE items SET quantity = GREATEST(0, quantity + ?) WHERE id = ? AND location_id = ?");
                     $stmt->bind_param("dii", $delta, $itemId, $locId);
                     $stmt->execute();
                     $stmt->close();
-               } elseif ($kind === 'sale') {
+
+                    // Record spending when restocking (positive delta) a raw material
+                    if ($delta > 0 && $iRow && $iRow['type'] === 'material') {
+                        $amount = $delta * (float)$iRow['cost_per_unit'];
+                        if ($amount > 0) {
+                            $stmt = $conn->prepare("
+                                INSERT INTO costs (item_id, item_name, location_id, amount, incurred_at, change_id)
+                                VALUES (?, ?, ?, ?, NOW(), ?)
+                            ");
+                            $stmt->bind_param("isidi", $itemId, $change['item_name'], $locId, $amount, $changeId);
+                            $stmt->execute();
+                            $stmt->close();
+                        }
+                    }
+                } elseif ($kind === 'sale') {
                     $itemId = (int)$change['item_id'];
                     $qty    = (float)$change['qty'];
 
